@@ -19,15 +19,19 @@ function createPool(): Pool {
   const isLocal =
     /^postgres(ql)?:\/\/[^@]*@(localhost|127\.0\.0\.1)(:|\/|$)/i.test(connectionString) ||
     /sslmode=disable/i.test(connectionString);
-  const useRenderSsl =
+  const useCloudSsl =
     !isLocal &&
     (process.env.RENDER === "true" ||
-      /render\.com|dpg-|sslmode=(require|verify-ca|verify-full)/i.test(connectionString));
+      process.env.VERCEL === "1" ||
+      /render\.com|dpg-|supabase\.co|pooler\.supabase\.com|sslmode=(require|verify-ca|verify-full)/i.test(
+        connectionString
+      ));
 
   const pool = new Pool({
     connectionString,
-    ...(useRenderSsl ? { ssl: { rejectUnauthorized: false } } : {}),
-    max: 5,
+    ...(useCloudSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    // Keep per-instance connections low on serverless platforms (Vercel + Supavisor).
+    max: process.env.VERCEL === "1" ? 3 : 5,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 15_000,
     application_name: "claimguard-web",
