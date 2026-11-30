@@ -1,9 +1,11 @@
-# ClaimGuard — Vercel + Supabase + Hugging Face Spaces Deployment Guide
+# ClaimGuard — Vercel + Supabase + Cloudflare Workers AI Deployment Guide (₹0 Stack)
 
-This guide covers deploying ClaimGuard across:
-1. **Supabase Managed PostgreSQL (`claimguard`, `ap-south-1`)** — PostgreSQL 17.12 + pgvector 0.8.2 *(already initialized)*.
-2. **Hugging Face Spaces (`cpu-basic`, Docker SDK)** — Python FastAPI embedding service (`sentence-transformers/all-MiniLM-L6-v2`, 384-dim).
-3. **Vercel (Hobby / Pro)** — Next.js 16 frontend + API routes (`Root Directory = backend`).
+This guide covers deploying ClaimGuard on a strictly **₹0/month** architecture:
+1. **Supabase Free (`claimguard`, `ap-south-1`)** — PostgreSQL 17.12 + pgvector 0.8.2 *(already initialized)*.
+2. **Cloudflare Workers AI Free** — `@cf/baai/bge-small-en-v1.5` (`384` dimensions, `cls` pooling, called directly from Next.js server routes).
+3. **Vercel Hobby** — Next.js 16 frontend + API routes (`Root Directory = backend`).
+
+*(No Hugging Face Space or separate Python FastAPI server is required in production. The `embedding-service/` FastAPI server remains available for local MiniLM development and optional Docker/Render deployments.)*
 
 ---
 
@@ -13,139 +15,121 @@ This guide covers deploying ClaimGuard across:
 Browser (HTTPS)
    │
    ▼
-Vercel (Next.js 16, Root Directory: backend/)
+Vercel Hobby (Next.js 16, Root Directory: backend/)
    ├──► Supabase Supavisor Transaction Pooler (IPv4, TLS, port 6543)
    │      role: claimguard_web.qfbxkemofpqmirnqdvis → PostgreSQL 17.12 + pgvector 0.8.2
-   └──► Hugging Face Space (Docker SDK, HTTPS, port 7860)
-          POST /embed → sentence-transformers/all-MiniLM-L6-v2 (384-dim)
+   └──► Cloudflare Workers AI REST API (HTTPS)
+          @cf/baai/bge-small-en-v1.5 (384-dim, pooling=cls, L2-normalized)
 ```
 
 ---
 
-## 2. Step 1 — Deploy the FastAPI Embedding Service on Hugging Face Spaces
+## 2. Cloudflare Workers AI Configuration, Limits & Quota
 
-Deploy the embedding service **first** so you have its public HTTPS URL ready for Vercel's `EMBEDDING_SERVICE_URL`.
+### 2a. Required Credentials (Server-Only Secrets)
+Create a Cloudflare API Token in **Cloudflare Dashboard → My Profile → API Tokens → Create Token** with **Account → Workers AI → Read** permission, and note your **Account ID** from the Cloudflare dashboard URL / overview sidebar:
 
-### 2a. Why Hugging Face Spaces (`cpu-basic`)
-- **Free specs:** 2 vCPU, **16 GB RAM**, 50 GB disk (avoids the OOM risk of 512 MB free tiers when loading PyTorch + `all-MiniLM-L6-v2`).
-- **Pre-cached model:** [embedding-service/Dockerfile](embedding-service/Dockerfile) installs CPU-only `torch==2.15.0` + `requirements.txt` and pre-caches `sentence-transformers/all-MiniLM-L6-v2` into `/home/user/app/.hf_cache` as non-root `user` (UID `1000`).
-- **Sleep policy:** Sleeps after 48 hours of inactivity; wakes automatically on request.
+| Variable | Required | Default / Value | Notes |
+|---|---|---|---|
+| `CLOUDFLARE_ACCOUNT_ID` | **Yes** | `<your-cloudflare-account-id>` | Never prefix with `NEXT_PUBLIC_` |
+| `CLOUDFLARE_API_TOKEN` | **Yes** | `<your-workers-ai-token>` | Server-only secret |
+| `CLOUDFLARE_EMBEDDING_MODEL` | Optional | `@cf/baai/bge-small-en-v1.5` | Fixed `384`-dim model |
+| `CLOUDFLARE_EMBEDDING_POOLING` | Optional | `cls` | Do not mix `cls` and `mean` vectors |
+| `EMBEDDING_MODEL_VERSION` | Optional | `cls-normalized-v1` | Recorded in `embedding_model` |
 
-### 2b. Create and Configure the Space
-1. Sign in at [huggingface.co/spaces](https://huggingface.co/spaces) and click **New Space**.
-2. Configure:
-   - **Space name:** `claimguard-embedding`
-   - **License:** MIT (or your preference)
-   - **Select the Space SDK:** **Docker** → **Blank**
-   - **Hardware:** `CPU basic · 2 vCPU · 16 GB · FREE`
-   - **Visibility:** Public (or Private if you add token auth later — Vercel currently calls `POST /embed` unauthenticated).
-3. Ensure your Space root `README.md` contains this YAML frontmatter:
-   ```yaml
-   ---
-   title: ClaimGuard Embedding Service
-   sdk: docker
-   app_port: 7860
-   ---
+When `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are **unset** (local dev), `backend/app/lib/embedding.ts` automatically falls back to `EMBEDDING_SERVICE_URL` / `http://127.0.0.1:8001` (FastAPI MiniLM).
+
+### 2b. 512-Token Input Limit & Safe Chunking for Long Descriptions
+- ClaimGuard accepts claim descriptions and reference fraud cases up to `5,000` characters (`~900–1,200` tokens), whereas `@cf/baai/bge-small-en-v1.5` enforces a strict **512-token** context ceiling and rejects oversized single inputs with **HTTP 400** (it does **not** silently truncate).
+- **Safe handling strategy (implemented identically in `backend/app/lib/embedding.ts` and `backend/scripts/migrate_cloudflare_bge.mjs`):**
+  1. Texts up to `1,400` characters (`~350` tokens) are embedded as a single input untouched.
+  2. Longer texts (`> 1,400` chars) are split into bounded overlapping chunks (`1,400` chars max, `150`-char overlap, preferring word boundaries), embedded together via Cloudflare Workers AI (`pooling: "cls"`), mean-pooled across chunks, and L2-normalized into a single unit-length `384`-dimensional vector.
+  3. Only `cls` and `mean` values are accepted for `CLOUDFLARE_EMBEDDING_POOLING`; any invalid value fails fast instead of silently mixing incompatible vectors.
+
+### 2c. 10,000 Neurons/Day Free Quota & Exhaustion Behavior
+- **Free allocation:** `10,000 Neurons/day` (resets daily at `00:00 UTC`).
+- **Consumption:** `@cf/baai/bge-small-en-v1.5` uses `1,841 Neurons per 1M input tokens` (`~0.2–0.5 Neurons` per typical claim, `< 1 Neuron` even at the `512`-token cap), giving **> 10,000 embeddings/day** on the free tier.
+- **Exhaustion behavior (fail-safe):** If the daily quota or rate limit is exceeded (`HTTP 429`), `embedText()` throws `EmbeddingUnavailableError`.
+  - `POST /api/claims` still **accepts and saves** the claim (`SUBMITTED`, `screening_status = 'FAILED'`), never marking it `LOW` risk.
+  - Approval remains blocked by database guards until staff re-screens the claim (`POST /api/claims/[id]/rescreen`) after the quota resets.
+  - `GET /api/similar` and `POST/PATCH /api/reference-cases` return `HTTP 503` without corrupting reference data.
+
+---
+
+## 3. Step 1 — Calibrate & Migrate Supabase Reference Embeddings (Before Vercel Deploy)
+
+> [!CAUTION]
+> **Run this migration BEFORE enabling Cloudflare credentials on Vercel.**
+> `sp_screen_claim` and `findSimilarCases` require `@cf/baai/bge-small-en-v1.5` (`cls-normalized-v1`) to be registered in `embedding_model` and active `reference_fraud_case` rows to use that `embedding_model_id`. Existing claims, assessments, matches, reviews, decisions, and prior audit history remain untouched.
+
+1. **Dry-run (default, read-only — verifies probes, proposed thresholds, and planned changes without writing):**
+   ```bash
+   # From repository root (export DATABASE_URL, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN in shell — never commit):
+   node backend/scripts/migrate_cloudflare_bge.mjs
    ```
-4. Upload (or push to the Space's Git repo) these files from `embedding-service/`:
-   - `Dockerfile`
-   - `.dockerignore`
-   - `requirements.txt`
-   - `app.py`
-   - `embedder.py`
-5. Wait for the Docker build to finish and status to turn **Running** (`Application startup complete`).
+   *(Or run `node backend/scripts/migrate_cloudflare_bge.mjs --calibrate-only` without `DATABASE_URL` to preview BGE probe scores against `reference_cases.json`.)*
 
-### 2c. Verify the Embedding Service
-```bash
-# 1. Health check
-curl https://<your-hf-username>-claimguard-embedding.hf.space/health
-# Expected:
-# {"status":"ok","model_name":"sentence-transformers/all-MiniLM-L6-v2","model_version":"normalized-v1","dimension":384,"load_seconds":...,"error":null}
+2. **Apply model registration, reference-case revision (`sp_revise_reference_case`), and inactive rule creation:**
+   ```bash
+   node backend/scripts/migrate_cloudflare_bge.mjs --apply
+   ```
+   This runs inside a single transaction to:
+   - Register `@cf/baai/bge-small-en-v1.5` (`cls-normalized-v1`, `384`) in `embedding_model`.
+   - Call `sp_revise_reference_case` for each active reference case (deactivating old MiniLM/placeholder rows and inserting linked BGE rows, preserving all historical `screening_match` references).
+   - Insert `v3.0-bge-small` into `risk_rule` with **`is_active = false`** (never activated automatically).
 
-# 2. Vector check
-curl -X POST https://<your-hf-username>-claimguard-embedding.hf.space/embed \
-  -H "Content-Type: application/json" \
-  -d '{"text":"Rear-end collision at traffic light with bumper damage"}'
-# Expected: JSON with "dimension": 384 and a 384-element float array.
-```
+3. **Review calibration output & activate the new `risk_rule` manually:**
+   Inspect the `FRAUD-LIKE` vs `ORDINARY` similarity ranges printed by the script, then activate `v3.0-bge-small` (adjusting thresholds first if needed) in Supabase SQL Editor or `psql`:
+   ```sql
+   BEGIN;
+   UPDATE risk_rule SET is_active = false WHERE is_active;
+   UPDATE risk_rule SET is_active = true  WHERE rule_version = 'v3.0-bge-small';
+   COMMIT;
+   ```
 
 ---
 
-## 3. Step 2 — Supabase Connection String Format
+## 4. Step 2 — Supabase Connection String Format
 
-Your Supabase project `claimguard` (`ap-south-1`, PostgreSQL 17.12 + pgvector 0.8.2) is already initialized with `claimguard_web` inheriting `claimguard_app`.
-
-> [!IMPORTANT]
-> **Use Supavisor Transaction Pooler (port `6543`) — NOT Direct Connection (`db.<ref>.supabase.co:5432`).**
-> - Vercel Serverless Functions run on IPv4-only AWS infrastructure, while Supabase free-tier Direct connections are IPv6-only (`ENETUNREACH`).
-> - Because `claimguard_web` is a custom PostgreSQL role, Supavisor requires the `<role>.<project-ref>` username format.
-
-Use this exact `DATABASE_URL` format (confirm the exact pooler host in **Supabase Dashboard → Connect → Transaction pooler**):
+Your Supabase project `claimguard` (`ap-south-1`, PostgreSQL 17.12 + pgvector 0.8.2) should be accessed from Vercel via **Supavisor Transaction Pooler (port `6543`)** (IPv4-compatible; Direct port `5432` is IPv6-only on free tier):
 
 ```text
 postgresql://claimguard_web.qfbxkemofpqmirnqdvis:<YOUR_CLAINGUARD_WEB_PASSWORD>@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require
 ```
 
-*(Never commit the real password. Verify the pooler prefix e.g. `aws-0-ap-south-1` vs `aws-1-ap-south-1` directly in your Supabase **Connect** modal.)*
-
-**Why Transaction Pooler (`6543`) works safely with ClaimGuard:**
-- `backend/app/db/pool.ts` enables TLS (`ssl: { rejectUnauthorized: false }`) for Supabase/Vercel while leaving `localhost`/`127.0.0.1` SSL-free, and caps per-lambda pool size to `max: 3` on Vercel.
-- All `set_config('claimguard.actor_id', $1, true)` audit calls use `is_local = true` inside explicit `BEGIN ... COMMIT` transactions.
-- `node-postgres` (`pg`) uses unnamed parameterized queries without `PREPARE` collisions.
+*(Confirm the exact `aws-*` pooler host prefix in **Supabase Dashboard → Connect → Transaction pooler**; never commit real passwords.)*
 
 ---
 
-## 4. Step 3 — Deploy Next.js on Vercel
+## 5. Step 3 — Deploy Next.js on Vercel Hobby
 
 1. Push your latest commits to `r4rishi7/Insurance-Claims-Processing` (`main`).
-2. Log in to [vercel.com](https://vercel.com) → **Add New… → Project**.
-3. Import `r4rishi7/Insurance-Claims-Processing`.
-4. **Configure Project:**
+2. Log in to [vercel.com](https://vercel.com) → **Add New… → Project** and import `r4rishi7/Insurance-Claims-Processing`.
+3. **Configure Project:**
    - **Framework Preset:** `Next.js`
    - **Root Directory:** **`backend`** *(click Edit and select `backend`)*
-   - **Build Command:** `npm run build` (default)
-   - **Install Command:** `npm ci` (or `npm install`, default)
+   - **Build Command:** `npm run build`
    - **Node.js Version:** `22.x`
-5. **Environment Variables** (add under **Production** and **Preview** if desired):
+4. **Environment Variables (Production):**
 
    | Name | Value | Required |
    |------|-------|----------|
    | `DATABASE_URL` | `postgresql://claimguard_web.qfbxkemofpqmirnqdvis:<password>@<pooler-host>:6543/postgres?sslmode=require` | **Yes** |
-   | `EMBEDDING_SERVICE_URL` | `https://<your-hf-username>-claimguard-embedding.hf.space` *(no trailing slash)* | **Yes** |
+   | `CLOUDFLARE_ACCOUNT_ID` | `<your-cloudflare-account-id>` | **Yes** |
+   | `CLOUDFLARE_API_TOKEN` | `<your-workers-ai-api-token>` | **Yes** |
    | `SCREENING_TOP_K` | `5` | Optional (default `5`) |
 
-   - `NODE_ENV=production` and `VERCEL=1` are set automatically by Vercel.
-   - Do **not** set `EMBEDDING_SERVICE_HOST` on Vercel.
-6. Click **Deploy** and wait for the build + deployment to turn **Ready**.
+   - Do **not** set `EMBEDDING_SERVICE_URL` or `EMBEDDING_SERVICE_HOST` unless intentionally overriding Cloudflare with a FastAPI URL.
+5. Click **Deploy**.
 
 ---
 
-## 5. Step 4 — Production Verification Checklist
+## 6. Step 4 — Production Verification Checklist
 
 Replace `<VERCEL_URL>` with your deployed `https://...vercel.app` URL:
 
-### 5a. Public Health Check (Unauthenticated)
-```bash
-curl -i https://<VERCEL_URL>/api/health
-# Expected: HTTP/2 200 and {"status":"ok"}
-```
-
-### 5b. Unauthenticated Route Protection
-```bash
-curl -i https://<VERCEL_URL>/api/auth/me
-# Expected: HTTP/2 401 and {"error":"Please sign in."}
-```
-
-### 5c. End-to-End Application Flow
-1. **Login (`https://<VERCEL_URL>/login`)**:
-   - Sign in as Policyholder (`holder.ananya@example.com` / `POLICYHOLDER!Test2026`), confirm redirect to `/my-claims` and `cg_session` cookie has `HttpOnly; Secure; SameSite=Lax`.
-2. **Claim Submission + Embedding + pgvector**:
-   - Submit a new claim under Ananya's active policy.
-   - Verify HTTP `201` and screening completes (`COMPLETED`, not `FAILED`).
-3. **Claims Adjuster Workflow**:
-   - Sign in as `adjuster.arjun@claimguard.internal` / `CLAIMS_ADJUSTER!Test2026`.
-   - Open `/adjuster/queue` and the submitted claim: verify risk indicator, similarity score, and matched reference fraud patterns load from Supabase `pgvector`.
-   - Test `INFO_REQUESTED` → Policyholder reply → `APPROVED` / `REJECTED` decision enforcement.
-4. **Admin & Audit Log**:
-   - Sign in as `admin.priya@claimguard.internal` / `ADMIN!Test2026`.
-   - Verify `/admin` reports, `/admin/audit`, `/admin/reference-cases`, `/similar` vector search, and `/admin/policies` work with zero `500`/`503` errors.
+1. **Public health check:** `curl -i https://<VERCEL_URL>/api/health` → `HTTP/2 200` `{"status":"ok"}`.
+2. **Unauthenticated guard:** `curl -i https://<VERCEL_URL>/api/auth/me` → `HTTP/2 401` `{"error":"Please sign in."}`.
+3. **Login & cookies:** Sign in at `/login` as `holder.ananya@example.com` (`POLICYHOLDER!Test2026`); verify redirect to `/my-claims` and `HttpOnly; Secure; SameSite=Lax` on `cg_session`.
+4. **Claim submission + Cloudflare BGE + pgvector:** Submit a claim under Ananya's active policy; confirm `screening.status === "COMPLETED"`.
+5. **Adjuster & Admin workflows:** Sign in as `adjuster.arjun@claimguard.internal` (`CLAIMS_ADJUSTER!Test2026`) and `admin.priya@claimguard.internal` (`ADMIN!Test2026`); verify `/adjuster/queue`, `/similar`, `INFO_REQUESTED` → response → `APPROVED`/`REJECTED`, `/admin`, and `/admin/audit` succeed with zero `500`/`503` errors.
