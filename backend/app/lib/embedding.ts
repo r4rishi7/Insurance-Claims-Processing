@@ -8,15 +8,20 @@
  *      credentials are absent, preserving local development and Render compatibility.
  */
 import pool from "@/app/db/pool";
-
-export const EMBEDDING_DIMENSION = 384;
-const TIMEOUT_MS = 30_000;
-
-export const DEFAULT_CLOUDFLARE_MODEL = "@cf/baai/bge-small-en-v1.5";
-export const DEFAULT_CLOUDFLARE_VERSION = "cls-normalized-v1";
-export const DEFAULT_CLOUDFLARE_POOLING = "cls";
-export const CLOUDFLARE_CHUNK_MAX_CHARS = 1400;
-export const CLOUDFLARE_CHUNK_OVERLAP_CHARS = 150;
+import {
+  EMBEDDING_DIMENSION,
+  DEFAULT_CLOUDFLARE_MODEL,
+  DEFAULT_CLOUDFLARE_VERSION,
+  DEFAULT_CLOUDFLARE_POOLING,
+  CLOUDFLARE_CHUNK_MAX_CHARS,
+  CLOUDFLARE_CHUNK_OVERLAP_CHARS,
+  EmbeddingUnavailableError,
+  resolveCloudflarePooling,
+  chunkText,
+  validateAndNormalizeVector,
+  meanPoolAndNormalize,
+  parseCloudflareEmbeddingResponse,
+} from "./embedding_core.mjs";
 
 export type CloudflarePooling = "cls" | "mean";
 
@@ -27,13 +32,22 @@ export interface Embedding {
   vector: number[];
 }
 
-/** Thrown when the embedding provider is down, slow, misconfigured, or returns invalid output. */
-export class EmbeddingUnavailableError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "EmbeddingUnavailableError";
-  }
-}
+export {
+  EMBEDDING_DIMENSION,
+  DEFAULT_CLOUDFLARE_MODEL,
+  DEFAULT_CLOUDFLARE_VERSION,
+  DEFAULT_CLOUDFLARE_POOLING,
+  CLOUDFLARE_CHUNK_MAX_CHARS,
+  CLOUDFLARE_CHUNK_OVERLAP_CHARS,
+  EmbeddingUnavailableError,
+  resolveCloudflarePooling,
+  chunkText,
+  validateAndNormalizeVector,
+  meanPoolAndNormalize,
+  parseCloudflareEmbeddingResponse,
+};
+
+const TIMEOUT_MS = 30_000;
 
 function serviceUrl(): string {
   // Resolution priority (Render-compatible, local-safe):
@@ -47,147 +61,6 @@ function serviceUrl(): string {
       ? `http://${process.env.EMBEDDING_SERVICE_HOST}`
       : "http://127.0.0.1:8001");
   return url.replace(/\/+$/, "");
-}
-
-/** Validates Cloudflare pooling strictly; only "cls" and "mean" are accepted. */
-export function resolveCloudflarePooling(raw: string | undefined): CloudflarePooling {
-  if (raw === undefined || raw.trim() === "") {
-    return DEFAULT_CLOUDFLARE_POOLING;
-  }
-  const value = raw.trim();
-  if (value === "cls" || value === "mean") {
-    return value;
-  }
-  throw new EmbeddingUnavailableError(
-    `invalid CLOUDFLARE_EMBEDDING_POOLING "${value}" (expected "cls" or "mean")`
-  );
-}
-
-/**
- * Splits text into bounded overlapping chunks so no chunk exceeds BGE's 512-token limit.
- * Short texts (<= maxChars) return as a single-element array untouched.
- */
-export function chunkText(
-  text: string,
-  maxChars = CLOUDFLARE_CHUNK_MAX_CHARS,
-  overlapChars = CLOUDFLARE_CHUNK_OVERLAP_CHARS
-): string[] {
-  const trimmed = text.trim();
-  if (!trimmed) {
-    throw new EmbeddingUnavailableError("embedding text must not be blank");
-  }
-  if (maxChars <= overlapChars || overlapChars < 0) {
-    throw new Error("invalid chunking configuration");
-  }
-  if (trimmed.length <= maxChars) {
-    return [trimmed];
-  }
-
-  const chunks: string[] = [];
-  let start = 0;
-  while (start < trimmed.length) {
-    let end = Math.min(start + maxChars, trimmed.length);
-    if (end < trimmed.length) {
-      const minBreak = start + Math.floor(maxChars * 0.75);
-      const lastSpace = trimmed.lastIndexOf(" ", end);
-      if (lastSpace > minBreak) {
-        end = lastSpace;
-      }
-    }
-    const piece = trimmed.slice(start, end).trim();
-    if (piece) chunks.push(piece);
-    if (end >= trimmed.length) break;
-    const nextStart = Math.max(start + 1, end - overlapChars);
-    start = nextStart;
-  }
-  return chunks;
-}
-
-/**
- * Validates a 384-dim finite numeric vector with non-zero L2 norm and returns
- * its unit-length normalized copy so cosine similarity matches dot product.
- */
-export function validateAndNormalizeVector(raw: unknown, sourceLabel: string): number[] {
-  if (
-    !Array.isArray(raw) ||
-    raw.length !== EMBEDDING_DIMENSION ||
-    !raw.every((x) => typeof x === "number" && Number.isFinite(x))
-  ) {
-    throw new EmbeddingUnavailableError(`${sourceLabel} returned an invalid vector`);
-  }
-  let sumSq = 0;
-  for (const x of raw) {
-    sumSq += x * x;
-  }
-  const norm = Math.sqrt(sumSq);
-  if (!Number.isFinite(norm) || norm <= 0) {
-    throw new EmbeddingUnavailableError(`${sourceLabel} returned a zero-norm vector`);
-  }
-  return raw.map((x) => x / norm);
-}
-
-/** Mean-pools one or more normalized chunk vectors and L2-normalizes the result. */
-export function meanPoolAndNormalize(vectors: unknown[], sourceLabel: string): number[] {
-  if (vectors.length === 0) {
-    throw new EmbeddingUnavailableError(`${sourceLabel} returned no embedding vectors`);
-  }
-  const normalizedChunks = vectors.map((v) => validateAndNormalizeVector(v, sourceLabel));
-  if (normalizedChunks.length === 1) {
-    return normalizedChunks[0];
-  }
-  const pooled = new Array<number>(EMBEDDING_DIMENSION).fill(0);
-  for (const vec of normalizedChunks) {
-    for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-      pooled[i] += vec[i];
-    }
-  }
-  for (let i = 0; i < EMBEDDING_DIMENSION; i++) {
-    pooled[i] /= normalizedChunks.length;
-  }
-  return validateAndNormalizeVector(pooled, sourceLabel);
-}
-
-/** Validates and extracts a mean-pooled 384-dim normalized vector from Cloudflare Workers AI JSON. */
-export function parseCloudflareEmbeddingResponse(
-  body: unknown,
-  modelName: string,
-  modelVersion: string,
-  expectedCount = 1
-): Embedding {
-  const payload = body as {
-    success?: unknown;
-    result?: { shape?: unknown; data?: unknown };
-  } | null;
-
-  if (!payload || typeof payload !== "object" || payload.success === false) {
-    throw new EmbeddingUnavailableError("Cloudflare Workers AI returned an unsuccessful response");
-  }
-
-  const shape = payload.result?.shape;
-  if (shape !== undefined) {
-    if (
-      !Array.isArray(shape) ||
-      shape.length !== 2 ||
-      typeof shape[0] !== "number" ||
-      shape[0] !== expectedCount ||
-      shape[1] !== EMBEDDING_DIMENSION
-    ) {
-      throw new EmbeddingUnavailableError("Cloudflare Workers AI returned an unexpected shape");
-    }
-  }
-
-  const data = payload.result?.data;
-  if (!Array.isArray(data) || data.length !== expectedCount) {
-    throw new EmbeddingUnavailableError("Cloudflare Workers AI returned unexpected embedding count");
-  }
-
-  const vector = meanPoolAndNormalize(data, "Cloudflare Workers AI");
-  return {
-    modelName,
-    modelVersion,
-    dimension: EMBEDDING_DIMENSION,
-    vector,
-  };
 }
 
 async function embedWithCloudflare(

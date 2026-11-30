@@ -25,14 +25,34 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Pool } from "pg";
+import { buildPgPoolConfig } from "../app/db/ssl.mjs";
+import {
+  EMBEDDING_DIMENSION as DIMENSION,
+  DEFAULT_CLOUDFLARE_MODEL as DEFAULT_MODEL,
+  DEFAULT_CLOUDFLARE_VERSION as DEFAULT_VERSION,
+  DEFAULT_CLOUDFLARE_POOLING as DEFAULT_POOLING,
+  CLOUDFLARE_CHUNK_MAX_CHARS as CHUNK_MAX_CHARS,
+  CLOUDFLARE_CHUNK_OVERLAP_CHARS as CHUNK_OVERLAP_CHARS,
+  resolveCloudflarePooling as resolvePooling,
+  chunkText,
+  validateAndNormalizeVector,
+  meanPoolAndNormalize,
+} from "../app/lib/embedding_core.mjs";
 
-export const DIMENSION = 384;
-export const DEFAULT_MODEL = "@cf/baai/bge-small-en-v1.5";
-export const DEFAULT_VERSION = "cls-normalized-v1";
-export const DEFAULT_POOLING = "cls";
+export {
+  DIMENSION,
+  DEFAULT_MODEL,
+  DEFAULT_VERSION,
+  DEFAULT_POOLING,
+  CHUNK_MAX_CHARS,
+  CHUNK_OVERLAP_CHARS,
+  resolvePooling,
+  chunkText,
+  validateAndNormalizeVector,
+  meanPoolAndNormalize,
+};
+
 export const DEFAULT_RULE_VERSION = "v3.0-bge-small";
-export const CHUNK_MAX_CHARS = 1400;
-export const CHUNK_OVERLAP_CHARS = 150;
 const TIMEOUT_MS = 30_000;
 const RULE_VERSION_RE = /^[A-Za-z0-9._-]{1,40}$/;
 
@@ -88,67 +108,6 @@ export function parseArgs(argv) {
     );
   }
   return opts;
-}
-
-export function resolvePooling(raw) {
-  if (raw === undefined || raw.trim() === "") return DEFAULT_POOLING;
-  const value = raw.trim();
-  if (value === "cls" || value === "mean") return value;
-  throw new Error(`Invalid CLOUDFLARE_EMBEDDING_POOLING "${value}" (expected "cls" or "mean")`);
-}
-
-export function chunkText(text, maxChars = CHUNK_MAX_CHARS, overlapChars = CHUNK_OVERLAP_CHARS) {
-  const trimmed = text.trim();
-  if (!trimmed) throw new Error("Cannot embed blank text");
-  if (maxChars <= overlapChars || overlapChars < 0) {
-    throw new Error("Invalid chunking configuration");
-  }
-  if (trimmed.length <= maxChars) return [trimmed];
-
-  const chunks = [];
-  let start = 0;
-  while (start < trimmed.length) {
-    let end = Math.min(start + maxChars, trimmed.length);
-    if (end < trimmed.length) {
-      const minBreak = start + Math.floor(maxChars * 0.75);
-      const lastSpace = trimmed.lastIndexOf(" ", end);
-      if (lastSpace > minBreak) end = lastSpace;
-    }
-    const piece = trimmed.slice(start, end).trim();
-    if (piece) chunks.push(piece);
-    if (end >= trimmed.length) break;
-    start = Math.max(start + 1, end - overlapChars);
-  }
-  return chunks;
-}
-
-export function validateAndNormalizeVector(raw) {
-  if (
-    !Array.isArray(raw) ||
-    raw.length !== DIMENSION ||
-    !raw.every((x) => typeof x === "number" && Number.isFinite(x))
-  ) {
-    throw new Error("Cloudflare Workers AI returned an invalid 384-dim vector");
-  }
-  let sumSq = 0;
-  for (const x of raw) sumSq += x * x;
-  const norm = Math.sqrt(sumSq);
-  if (!Number.isFinite(norm) || norm <= 0) {
-    throw new Error("Cloudflare Workers AI returned a zero-norm vector");
-  }
-  return raw.map((x) => x / norm);
-}
-
-export function meanPoolAndNormalize(vectors) {
-  if (vectors.length === 0) throw new Error("No chunk vectors to pool");
-  const normalized = vectors.map(validateAndNormalizeVector);
-  if (normalized.length === 1) return normalized[0];
-  const pooled = new Array(DIMENSION).fill(0);
-  for (const vec of normalized) {
-    for (let i = 0; i < DIMENSION; i++) pooled[i] += vec[i];
-  }
-  for (let i = 0; i < DIMENSION; i++) pooled[i] /= normalized.length;
-  return validateAndNormalizeVector(pooled);
 }
 
 export async function embedTextsCloudflare(texts, cfg, fetchImpl = fetch) {
@@ -283,13 +242,14 @@ export function calibrateAgainstRefs(refCases, refVectors, fraudVectors, ordinar
   };
 }
 
-export function createSslPool(connectionString) {
-  const isLocal =
-    /^postgres(ql)?:\/\/[^@]*@(localhost|127\.0\.0\.1)(:|\/|$)/i.test(connectionString) ||
-    /sslmode=disable/i.test(connectionString);
-  return new Pool({
+export function createSslPool(connectionString, env = process.env) {
+  const { connectionString: resolvedConnectionString, ssl } = buildPgPoolConfig(
     connectionString,
-    ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
+    env
+  );
+  return new Pool({
+    connectionString: resolvedConnectionString,
+    ...(ssl !== undefined ? { ssl } : {}),
     max: 2,
     connectionTimeoutMillis: 15_000,
     application_name: "claimguard-bge-migrator",
@@ -354,7 +314,7 @@ export async function runMigration({
     return { mode, casesRevised: 0, calibration: cal };
   }
 
-  const pool = poolFactory(env.DATABASE_URL);
+  const pool = poolFactory(env.DATABASE_URL, env);
   const client = await pool.connect();
   try {
     // Pre-flight read-only queries (shared by both dry-run and --apply, BEFORE any transaction).

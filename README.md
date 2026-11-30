@@ -331,6 +331,13 @@ copy .env.example .env.local       # then edit DATABASE_URL
 npm run dev                         # http://localhost:3000
 ```
 
+### 4. Cloud deployment (₹0 Vercel + Supabase + Cloudflare Workers AI)
+
+For the zero-cost cloud stack (**Vercel Hobby** + **Supabase Free** + **Cloudflare Workers AI Free** `@cf/baai/bge-small-en-v1.5`), see:
+- Setup & deployment guide: [`VERCEL_SUPABASE_DEPLOYMENT_GUIDE.md`](VERCEL_SUPABASE_DEPLOYMENT_GUIDE.md)
+- Calibration & reference-case migration script: [`backend/scripts/migrate_cloudflare_bge.mjs`](backend/scripts/migrate_cloudflare_bge.mjs)
+- Deployment, migration, test, and rollback reports: [`CLAIMGUARD_FINAL_DEPLOYMENT_REPORT.md`](CLAIMGUARD_FINAL_DEPLOYMENT_REPORT.md), [`CLAIMGUARD_DATABASE_MIGRATION_REPORT.md`](CLAIMGUARD_DATABASE_MIGRATION_REPORT.md), [`CLAIMGUARD_PRODUCTION_TEST_REPORT.md`](CLAIMGUARD_PRODUCTION_TEST_REPORT.md), [`CLAIMGUARD_ROLLBACK_GUIDE.md`](CLAIMGUARD_ROLLBACK_GUIDE.md)
+
 ### Environment variables
 
 | Variable | Used by | Default / example |
