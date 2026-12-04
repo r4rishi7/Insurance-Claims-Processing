@@ -160,6 +160,15 @@ export async function embedText(text: string): Promise<Embedding> {
       "Cloudflare Workers AI configuration incomplete (set both CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)"
     );
   }
+  if (
+    process.env.VERCEL === "1" &&
+    !process.env.EMBEDDING_SERVICE_URL?.trim() &&
+    !process.env.EMBEDDING_SERVICE_HOST?.trim()
+  ) {
+    throw new EmbeddingUnavailableError(
+      "Cloudflare Workers AI credentials are required in Vercel (set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN)"
+    );
+  }
   return embedWithFastApi(text);
 }
 
