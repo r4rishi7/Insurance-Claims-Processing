@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { getSessionUser, homePathFor } from "@/app/lib/auth";
+import ClaimGuardLogo from "@/app/components/ClaimGuardLogo";
 import LoginForm from "./LoginForm";
 import FirstLoginPasswordDialog from "./FirstLoginPasswordDialog";
 
@@ -15,14 +16,8 @@ export default async function LoginPage() {
         <FirstLoginPasswordDialog fullName={user.fullName} email={user.email} />
       )}
       <div className="w-full max-w-sm">
-        <div className="mb-6 flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#315ee7] text-xl font-bold text-white">
-            C
-          </span>
-          <div>
-            <p className="text-lg font-bold tracking-tight text-[#172b4d]">ClaimGuard</p>
-            <p className="text-xs text-slate-500">Claims intelligence</p>
-          </div>
+        <div className="mb-6">
+          <ClaimGuardLogo size="md" variant="light" subtitle="Claims intelligence" />
         </div>
         <div className="panel p-6">
           <h1 className="text-lg font-bold text-[#172b4d]">Sign in</h1>
