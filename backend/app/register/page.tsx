@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { getSessionUser, homePathFor } from "@/app/lib/auth";
+import ClaimGuardLogo from "@/app/components/ClaimGuardLogo";
 import RegisterForm from "./RegisterForm";
 
 export const metadata = { title: "Create account | ClaimGuard" };
@@ -12,14 +13,8 @@ export default async function RegisterPage() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-[#f4f6fa] px-4 py-8">
       <div className="w-full max-w-md">
-        <div className="mb-6 flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#315ee7] text-xl font-bold text-white">
-            C
-          </span>
-          <div>
-            <p className="text-lg font-bold tracking-tight text-[#172b4d]">ClaimGuard</p>
-            <p className="text-xs text-slate-500">Policyholder registration</p>
-          </div>
+        <div className="mb-6">
+          <ClaimGuardLogo size="md" variant="light" subtitle="Policyholder registration" />
         </div>
         <div className="panel p-6">
           <h1 className="text-lg font-bold text-[#172b4d]">Create account</h1>

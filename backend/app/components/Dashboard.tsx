@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { DashboardStats, ClaimRow, SessionUser } from "@/app/types";
 import { ROLE_LABELS } from "@/app/types";
+import ClaimGuardLogo from "@/app/components/ClaimGuardLogo";
 import LogoutButton from "@/app/components/LogoutButton";
 import { NAV } from "@/app/lib/nav";
 
@@ -227,16 +228,8 @@ export default function Dashboard({ user, unread }: { user: SessionUser; unread:
       {/* Sidebar                                                            */}
       {/* ----------------------------------------------------------------- */}
       <aside className="sidebar fixed inset-y-0 left-0 z-10 flex w-[248px] flex-col bg-[#152b4d] px-4 py-6 text-white">
-        <a href="#" className="mb-9 flex items-center gap-3 px-2">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#315ee7] text-xl font-bold">
-            C
-          </span>
-          <span>
-            <span className="block text-lg font-bold tracking-tight">
-              ClaimGuard
-            </span>
-            <span className="text-xs text-slate-400">Claims intelligence</span>
-          </span>
+        <a href="#" className="mb-9 flex items-center px-2">
+          <ClaimGuardLogo size="md" variant="dark" subtitle="Claims intelligence" />
         </a>
 
         <p className="mb-3 px-3 text-[10px] font-bold uppercase tracking-[.18em] text-slate-400">

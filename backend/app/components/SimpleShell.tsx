@@ -1,5 +1,6 @@
 import type { SessionUser } from "@/app/types";
 import { ROLE_LABELS } from "@/app/types";
+import ClaimGuardLogo from "@/app/components/ClaimGuardLogo";
 import LogoutButton from "@/app/components/LogoutButton";
 import NavLinks from "@/app/components/NavLinks";
 import { unreadNotificationCount } from "@/app/lib/notifications";
@@ -26,11 +27,8 @@ export default async function SimpleShell({
   return (
     <div className="min-h-screen bg-[#f4f6fa]">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e5eaf1] bg-white px-5 py-4 md:px-9">
-        <a href="/" className="flex items-center gap-3">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#315ee7] font-bold text-white">
-            C
-          </span>
-          <p className="text-sm font-bold text-[#172b4d]">ClaimGuard</p>
+        <a href="/" className="flex items-center">
+          <ClaimGuardLogo size="sm" variant="light" />
         </a>
         <div className="flex items-center gap-4">
           <div className="text-right">
