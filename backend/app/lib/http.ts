@@ -65,13 +65,17 @@ const FRIENDLY: [RegExp, string | ((m: RegExpMatchArray) => string)][] = [
   [/no outstanding information request/, "There is no open information request on this claim."],
   [/already been answered/, "You have already answered this information request."],
   [/is not waiting for information/, "This claim is not waiting for information."],
+  [/last active administrator cannot be demoted/, "You cannot demote the last active administrator."],
   [/last active administrator/, "You cannot deactivate the last active administrator."],
+  [/cannot change: user appears in role-bound records/,
+    "This user's role cannot be changed because they already have policies, reviews, or reference cases."],
   [/already has a completed screening/, "This claim already has a completed screening."],
   [/must be marked read before dismissal/, "Mark the notification as read before dismissing it."],
   [/dismissed notification cannot be reopened/, "This notification was already dismissed."],
 ];
 
 const FRIENDLY_CONSTRAINT: Record<string, string> = {
+  ux_app_user_email: "An account with this email address already exists.",
   policy_policy_number_key: "That policy number is already in use.",
   ck_policy_dates: "The expiry date must be after the effective date.",
   ck_claim_amount: "The claimed amount must be greater than zero.",
